@@ -114,7 +114,11 @@ export default function HomeScreen() {
               </Pressable>
             </View>
             {recentDocs.map((doc) => (
-              <View key={doc.id} style={[styles.docRow, { backgroundColor: theme.card, borderColor: theme.border }]}>
+              <Pressable
+                key={doc.id}
+                onPress={() => router.push(`/document/${doc.id}` as never)}
+                style={[styles.docRow, { backgroundColor: theme.card, borderColor: theme.border }]}
+              >
                 <View style={styles.docInfo}>
                   <Text style={[styles.docTitle, { color: theme.text }]} numberOfLines={1}>
                     {doc.title}
@@ -126,7 +130,7 @@ export default function HomeScreen() {
                 <Text style={[styles.docAmt, { color: theme.text }]}>
                   {formatMinorAmount(doc.amount_minor, doc.currency, { hideDecimalsIfWhole: true })}
                 </Text>
-              </View>
+              </Pressable>
             ))}
           </View>
         )}

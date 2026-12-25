@@ -1,0 +1,23 @@
+apply plugin: 'com.android.library'
+
+group = 'com.keepora.vaultpdf'
+version = '1.0.0'
+
+def expoModulesCorePlugin = new File(project(":expo-modules-core").projectDir.absolutePath, "ExpoModulesCorePlugin.gradle")
+apply from: expoModulesCorePlugin
+applyKotlinExpoModulesCorePlugin()
+useCoreDependencies()
+useExpoPublishing()
+
+android {
+  namespace "com.keepora.vaultpdf"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}
+
+dependencies {
+  // Apache PDFBox for Android: encrypted PDF detection, in-memory unlock, & embedded text extraction
+  implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
+}

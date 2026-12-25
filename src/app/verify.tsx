@@ -3,7 +3,15 @@ import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { openEncryptedVaultDb } from '@/db/client';
-import { saveVerifiedDocument } from '@/repositories/vaultRepository';
+import {
+  assignReminderOsNotifId,
+  listDocumentFingerprints,
+  listReminders,
+  saveVerifiedDocument,
+} from '@/repositories/vaultRepository';
+import { encryptAndStoreBlob, encryptAndStoreFromUri } from '@/storage/blobStore';
+import { detectDuplicates, DuplicateMatch } from '@/extraction/dedupe';
+import { reconcileNativeNotificationQueue } from '@/reminders/scheduler';
 import { useAppStore } from '@/store/useAppStore';
 import { useTheme } from '@/hooks/useTheme';
 import { addMonthsClamped, parseLocaleDate } from '@/utils/dates';
@@ -37,6 +45,31 @@ export default function VerifyScreen() {
   const [splitAssets, setSplitAssets] = React.useState((ext?.lineItems.length ?? 0) > 0);
   const [autoReminders, setAutoReminders] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
+  const [dupWarning, setDupWarning] = React.useState<DuplicateMatch | null>(null);
+
+  React.useEffect(() => {
+    if (!pending) return;
+    let active = true;
+    (async () => {
+      const { raw } = await openEncryptedVaultDb({ allowUnencryptedDevFallback: __DEV__ });
+      const fps = await listDocumentFingerprints(raw);
+      const parsedDate = parseLocaleDate(dateInput, dateFormat)?.epochMs ?? null;
+      const matches = detectDuplicates(
+        {
+          merchant,
+          docNumber,
+          docDate: parsedDate,
+          amountMinor: parseAmountToMinor(amountInput),
+          sourceHashSha256: pending.sourceHashSha256,
+        },
+        fps
+      );
+      if (active) setDupWarning(matches[0] ?? null);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [pending, merchant, docNumber, dateInput, amountInput, dateFormat]);
 
   if (!pending || !ext) {
     return (
@@ -63,24 +96,49 @@ export default function VerifyScreen() {
       const parsedDate = parseLocaleDate(dateInput, dateFormat)?.epochMs ?? Date.now();
       const amountMinor = parseAmountToMinor(amountInput);
 
-      const newAssets = splitAssets && ext.lineItems.length > 0
-        ? ext.lineItems.map((item, idx) => ({
-            name: item.label,
-            category: 'appliance',
-            priceMinor: item.unitPriceMinor ?? null,
-            serialNumber: idx === 0 && serialNumber ? serialNumber : null,
-            warranties:
-              idx === 0 && ext.warrantyHints.length > 0
-                ? ext.warrantyHints.map((h) => ({
-                    componentName: h.componentName,
-                    warrantyType: h.componentName.toLowerCase().includes('comp') ? 'manufacturer' : 'component',
-                    startDate: parsedDate,
-                    endDate: addMonthsClamped(parsedDate, h.durationMonths),
-                    provider: merchant || null,
-                  }))
-                : [],
-          }))
-        : [];
+      // Encrypt actual document bytes into app-private blob store (envelope DEK wrapped by File KEK)
+      let encryptedFileMeta;
+      const isVirtual =
+        pending.sourceUri.startsWith('sample://') || pending.sourceUri.startsWith('paste://');
+      if (pending.unlockedPdfBytes) {
+        const stored = await encryptAndStoreBlob(pending.unlockedPdfBytes);
+        encryptedFileMeta = {
+          ...stored,
+          mimeType: pending.mimeType,
+          originalName: pending.originalName,
+          wasPwdLocked: true,
+          storedUnlocked: true,
+        };
+      } else if (!isVirtual && pending.sourceUri.startsWith('file://')) {
+        const stored = await encryptAndStoreFromUri(pending.sourceUri);
+        encryptedFileMeta = {
+          ...stored,
+          mimeType: pending.mimeType,
+          originalName: pending.originalName,
+          wasPwdLocked: pending.wasPwdLocked,
+          storedUnlocked: pending.storedUnlocked ?? true,
+        };
+      }
+
+      const newAssets =
+        splitAssets && ext.lineItems.length > 0
+          ? ext.lineItems.map((item, idx) => ({
+              name: item.label,
+              category: 'appliance',
+              priceMinor: item.unitPriceMinor ?? null,
+              serialNumber: idx === 0 && serialNumber ? serialNumber : null,
+              warranties:
+                idx === 0 && ext.warrantyHints.length > 0
+                  ? ext.warrantyHints.map((h) => ({
+                      componentName: h.componentName,
+                      warrantyType: h.componentName.toLowerCase().includes('comp') ? 'manufacturer' : 'component',
+                      startDate: parsedDate,
+                      endDate: addMonthsClamped(parsedDate, h.durationMonths),
+                      provider: merchant || null,
+                    }))
+                  : [],
+            }))
+          : [];
 
       const remindersToCreate =
         autoReminders && ext.warrantyHints.length > 0
@@ -103,7 +161,7 @@ export default function VerifyScreen() {
             })
           : [];
 
-      await saveVerifiedDocument(raw, {
+      const docId = await saveVerifiedDocument(raw, {
         deviceId,
         categoryId: ext.suggestedCategoryId,
         docType: ext.docType,
@@ -120,14 +178,38 @@ export default function VerifyScreen() {
         overallConfidence: ext.overallConfidence,
         engine: ext.engine,
         templateId: ext.templateId,
-        sourceHashSha256: pending.sourceHashSha256,
+        sourceHashSha256: encryptedFileMeta?.sha256Plain ?? pending.sourceHashSha256,
+        encryptedFile: encryptedFileMeta,
         newAssets,
         reminders: remindersToCreate,
       });
 
+      // Immediately reconcile offline OS notification queue (iOS 60-slot rolling cap)
+      const allReminders = await listReminders(raw);
+      await reconcileNativeNotificationQueue(
+        allReminders.map((r) => ({
+          id: r.id,
+          title: r.title,
+          reminderType: r.reminder_type,
+          dueAt: r.due_at,
+          leadOffsetDays: r.lead_offset_days,
+          fireAt: r.fire_at,
+          localHour: r.local_hour,
+          localMinute: r.local_minute,
+          rrule: r.rrule,
+          status: r.status,
+          snoozedUntil: r.snoozed_until,
+          osNotifId: r.os_notif_id,
+          deletedAt: r.deleted_at,
+        })),
+        (id, osId) => assignReminderOsNotifId(raw, id, osId)
+      ).catch(() => {
+        // Non-fatal in simulator / permission-denied state
+      });
+
       bumpDbRevision();
       setPendingCapture(null);
-      router.replace('/(tabs)');
+      router.replace(`/document/${docId}` as never);
     } finally {
       setSaving(false);
     }
@@ -149,6 +231,7 @@ export default function VerifyScreen() {
         <View style={[styles.banner, { backgroundColor: theme.card, borderColor: theme.border }]}>
           <Text style={[styles.bannerTitle, { color: theme.text }]}>
             Type: {ext.docType.toUpperCase()} · Engine: {ext.engine}
+            {pending.wasPwdLocked ? ' · Unlocked PDF' : ''}
           </Text>
           {ext.templateId ? (
             <Text style={[styles.bannerSub, { color: theme.success }]}>Template matched: {ext.templateId}</Text>
@@ -156,6 +239,15 @@ export default function VerifyScreen() {
             <Text style={[styles.bannerSub, { color: theme.textMuted }]}>Generic locale-aware rules applied</Text>
           )}
         </View>
+
+        {dupWarning ? (
+          <View style={[styles.banner, { backgroundColor: theme.card, borderColor: theme.warning }]}>
+            <Text style={[styles.bannerTitle, { color: theme.warning }]}>Possible Duplicate Detected</Text>
+            <Text style={[styles.bannerSub, { color: theme.textMuted }]}>
+              Matches “{dupWarning.title}”: {dupWarning.reason}
+            </Text>
+          </View>
+        ) : null}
 
         <FieldInput label="Record Title" value={title} onChangeText={setTitle} color={theme.primary} theme={theme} />
         <FieldInput label="Merchant / Provider" value={merchant} onChangeText={setMerchant} color={levelColor('merchant')} theme={theme} />
@@ -245,7 +337,7 @@ function FieldInput({
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: SPACING.lg, borderBottomWidth: 0 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: SPACING.lg },
   title: { fontSize: 17, fontWeight: '800' },
   content: { padding: SPACING.lg, gap: SPACING.sm, paddingBottom: 40 },
   banner: { padding: SPACING.md, borderRadius: RADIUS.md, borderWidth: 1, marginBottom: 4 },

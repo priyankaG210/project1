@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { openEncryptedVaultDb } from '@/db/client';
 import { getOrCreateDeviceId } from '@/crypto/keyManager';
 import { configureNotificationCategories } from '@/reminders/scheduler';
+import { wipeEphemeralCache } from '@/storage/blobStore';
 import { useAppStore } from '@/store/useAppStore';
 import { useTheme } from '@/hooks/useTheme';
 import { VaultLockScreen } from '@/components/VaultLockScreen';
@@ -23,6 +24,7 @@ export default function RootLayout() {
     let active = true;
     (async () => {
       try {
+        wipeEphemeralCache(); // Always scrub any leftover decrypted temp share/preview files
         const [{ cipherVersion }, deviceId] = await Promise.all([
           openEncryptedVaultDb({ allowUnencryptedDevFallback: __DEV__ }),
           getOrCreateDeviceId(),
@@ -42,11 +44,12 @@ export default function RootLayout() {
     };
   }, [setBooted]);
 
-  // Enforce biometric auto-lock after configured background grace timeout
+  // Enforce biometric auto-lock and wipe decrypted share cache on backgrounding
   React.useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
       const store = useAppStore.getState();
       if (nextState === 'background' || nextState === 'inactive') {
+        wipeEphemeralCache();
         store.recordBackgrounded();
       } else if (nextState === 'active' && store.lock.biometricEnabled) {
         const bgAt = store.lock.lastBackgroundedAt;
@@ -101,6 +104,10 @@ export default function RootLayout() {
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="capture" options={{ presentation: 'modal', headerShown: false }} />
         <Stack.Screen name="verify" options={{ presentation: 'modal', headerShown: false }} />
+        <Stack.Screen name="document/[id]" options={{ presentation: 'card', headerShown: false }} />
+        <Stack.Screen name="asset/[id]" options={{ presentation: 'card', headerShown: false }} />
+        <Stack.Screen name="backup" options={{ presentation: 'card', headerShown: false }} />
+        <Stack.Screen name="trash" options={{ presentation: 'card', headerShown: false }} />
         <Stack.Screen name="settings" options={{ presentation: 'card', headerShown: false }} />
       </Stack>
     </SafeAreaProvider>

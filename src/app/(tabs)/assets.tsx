@@ -1,6 +1,7 @@
 import React from 'react';
-import { FlatList, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { router } from 'expo-router';
 import { openEncryptedVaultDb } from '@/db/client';
 import { AssetRow, listAssetsWithSummary } from '@/repositories/vaultRepository';
 import { useAppStore } from '@/store/useAppStore';
@@ -42,7 +43,10 @@ export default function AssetsScreen() {
           const daysLeft = item.next_warranty_end ? daysUntil(item.next_warranty_end) : null;
           const isSoon = daysLeft !== null && daysLeft <= 30;
           return (
-            <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+            <Pressable
+              onPress={() => router.push(`/asset/${item.id}` as never)}
+              style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}
+            >
               <View style={styles.topRow}>
                 <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>
                   {item.name}
@@ -63,7 +67,7 @@ export default function AssetsScreen() {
                   ● Next expiry: {formatDatePref(item.next_warranty_end, dateFormat)} ({daysLeft}d left)
                 </Text>
               ) : null}
-            </View>
+            </Pressable>
           );
         }}
         ListEmptyComponent={

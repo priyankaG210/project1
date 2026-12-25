@@ -139,4 +139,25 @@ test('pipeline prefers PDF text layer and throws EncryptedPdfError when locked',
   assert.equal(ocrCalled, false);
   assert.equal(textRes.engine, 'pdf_text');
   assert.equal(textRes.fields.merchant.value, 'Amazon India');
+
+  // Case 3: Image-only PDF (unlocked with password) falls back to rasterize + OCR
+  let receivedPwd: string | undefined;
+  const ocrFallbackRes = await runOnDeviceExtraction({
+    uri: 'file:///scanned.pdf',
+    mimeType: 'application/pdf',
+    pdfPassword: 'secret',
+    pdfAdapter: {
+      inspect: async (_u, pwd) => {
+        receivedPwd = pwd;
+        return { pageCount: 1, isEncrypted: false, extractedText: '' };
+      },
+      unlockInMemory: async () => new Uint8Array(),
+      rasterizePages: async () => ['file:///cache/page1.png'],
+    },
+    ocrAdapter: mockOcr,
+  });
+  assert.equal(receivedPwd, 'secret');
+  assert.equal(ocrCalled, true);
+  assert.equal(ocrFallbackRes.engine, 'mlkit');
+  assert.equal(ocrFallbackRes.fields.totalAmount.value, 50000);
 });

@@ -17,6 +17,8 @@ export interface PendingCaptureDraft {
   originalName: string;
   sourceHashSha256: string;
   wasPwdLocked: boolean;
+  storedUnlocked?: boolean;
+  unlockedPdfBytes?: Uint8Array;
   extraction: ExtractionResult;
 }
 

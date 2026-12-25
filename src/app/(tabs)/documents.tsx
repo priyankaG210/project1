@@ -1,6 +1,7 @@
 import React from 'react';
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SYSTEM_CATEGORIES } from '@/constants/brand';
 import { openEncryptedVaultDb } from '@/db/client';
@@ -82,7 +83,10 @@ export default function DocumentsScreen() {
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.list}
         renderItem={({ item }) => (
-          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+          <Pressable
+            onPress={() => router.push(`/document/${item.id}` as never)}
+            style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}
+          >
             <View style={[styles.thumb, { backgroundColor: theme.surface }]}>
               <Ionicons name="document-text-outline" size={20} color={theme.primary} />
             </View>
@@ -105,7 +109,7 @@ export default function DocumentsScreen() {
                 <Ionicons name="trash-outline" size={16} color={theme.textMuted} />
               </Pressable>
             </View>
-          </View>
+          </Pressable>
         )}
         ListEmptyComponent={
           <Text style={[styles.empty, { color: theme.textMuted }]}>

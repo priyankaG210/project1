@@ -203,6 +203,22 @@ export interface SaveVerifiedDocumentInput {
   engine: string;
   templateId?: string | null;
   sourceHashSha256?: string | null;
+  /** Optional encrypted file metadata stored in `document_files` */
+  encryptedFile?: {
+    fileId: string;
+    relativePath: string;
+    mimeType: string;
+    originalName: string;
+    byteSize: number;
+    pageCount?: number;
+    wasPwdLocked?: boolean;
+    storedUnlocked?: boolean;
+    fileKeyWrap: string;
+    cipherNonce: string;
+    cipherTag: string;
+    sha256Plain: string;
+    sha256Cipher: string;
+  };
   /** Optional multi-asset creation linked directly to this document */
   newAssets?: Array<{
     name: string;
@@ -297,6 +313,33 @@ export async function saveVerifiedDocument(
       input.deviceId,
       now
     );
+
+    if (input.encryptedFile) {
+      const f = input.encryptedFile;
+      await db.runAsync(
+        `INSERT INTO document_files (
+          id, document_id, relative_path, mime_type, original_name, byte_size, page_count,
+          was_pwd_locked, stored_unlocked, file_key_wrap, cipher_nonce, cipher_tag,
+          sha256_plain, sha256_cipher, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        f.fileId,
+        docId,
+        f.relativePath,
+        f.mimeType,
+        f.originalName,
+        f.byteSize,
+        f.pageCount ?? 1,
+        f.wasPwdLocked ? 1 : 0,
+        f.storedUnlocked === false ? 0 : 1,
+        f.fileKeyWrap,
+        f.cipherNonce,
+        f.cipherTag,
+        f.sha256Plain,
+        f.sha256Cipher,
+        now,
+        now
+      );
+    }
 
     let primaryAssetId: string | null = null;
     for (const a of input.newAssets ?? []) {
@@ -422,3 +465,257 @@ export async function softDeleteDocument(db: SQLiteDatabase, documentId: string)
     await db.runAsync(`DELETE FROM docs_fts WHERE document_id = ?`, documentId);
   });
 }
+
+export interface DocumentFileRow {
+  id: string;
+  document_id: string;
+  relative_path: string;
+  mime_type: string;
+  original_name: string;
+  byte_size: number;
+  page_count: number;
+  was_pwd_locked: number;
+  stored_unlocked: number;
+  file_key_wrap: string;
+  cipher_nonce: string;
+  cipher_tag: string;
+  sha256_plain: string;
+  sha256_cipher: string;
+}
+
+export interface ServiceLogRow {
+  id: string;
+  asset_id: string;
+  document_id: string | null;
+  service_date: number;
+  service_center: string | null;
+  issue_summary: string;
+  cost_minor: number;
+  currency: CurrencyCode;
+  under_warranty: number;
+  odometer_km: number | null;
+  next_service_due: number | null;
+}
+
+export interface DocumentDetailBundle {
+  document: DocumentRow;
+  files: DocumentFileRow[];
+  linkedAssets: Array<{ id: string; name: string; category: string; allocated_minor: number | null; relation: string }>;
+  reminders: ReminderRow[];
+  rawOcrText: string | null;
+}
+
+export async function getDocumentDetail(db: SQLiteDatabase, documentId: string): Promise<DocumentDetailBundle | null> {
+  const doc = await db.getFirstAsync<DocumentRow>(`SELECT * FROM documents WHERE id = ?`, documentId);
+  if (!doc) return null;
+  const [files, linkedAssets, reminders, ext] = await Promise.all([
+    db.getAllAsync<DocumentFileRow>(`SELECT * FROM document_files WHERE document_id = ? ORDER BY created_at ASC`, documentId),
+    db.getAllAsync<{ id: string; name: string; category: string; allocated_minor: number | null; relation: string }>(
+      `SELECT a.id, a.name, a.category, da.allocated_minor, da.relation
+       FROM document_assets da JOIN assets a ON a.id = da.asset_id
+       WHERE da.document_id = ? AND a.deleted_at IS NULL`,
+      documentId
+    ),
+    db.getAllAsync<ReminderRow>(
+      `SELECT * FROM reminders WHERE document_id = ? AND deleted_at IS NULL ORDER BY due_at ASC`,
+      documentId
+    ),
+    db.getFirstAsync<{ raw_text: string }>(`SELECT raw_text FROM document_extractions WHERE document_id = ?`, documentId),
+  ]);
+  return { document: doc, files, linkedAssets, reminders, rawOcrText: ext?.raw_text ?? null };
+}
+
+export async function updateDocumentMetadata(
+  db: SQLiteDatabase,
+  documentId: string,
+  patch: { title: string; merchant: string | null; notes: string | null }
+): Promise<void> {
+  const now = Date.now();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `UPDATE documents SET title = ?, merchant = ?, notes = ?, updated_at = ? WHERE id = ?`,
+      patch.title,
+      patch.merchant,
+      patch.notes,
+      now,
+      documentId
+    );
+    await db.runAsync(
+      `UPDATE docs_fts SET title = ?, merchant = ?, notes = ? WHERE document_id = ?`,
+      patch.title,
+      patch.merchant ?? '',
+      patch.notes ?? '',
+      documentId
+    );
+  });
+}
+
+export interface AssetDetailBundle {
+  asset: AssetRow;
+  warranties: WarrantyRow[];
+  linkedDocuments: Array<{ id: string; title: string; doc_type: string; doc_date: number | null; amount_minor: number | null; currency: CurrencyCode; relation: string }>;
+  serviceLogs: ServiceLogRow[];
+}
+
+export async function getAssetDetail(db: SQLiteDatabase, assetId: string): Promise<AssetDetailBundle | null> {
+  const asset = await db.getFirstAsync<AssetRow>(`SELECT * FROM assets WHERE id = ?`, assetId);
+  if (!asset) return null;
+  const [warranties, linkedDocuments, serviceLogs] = await Promise.all([
+    listWarrantiesForAsset(db, assetId),
+    db.getAllAsync<{ id: string; title: string; doc_type: string; doc_date: number | null; amount_minor: number | null; currency: CurrencyCode; relation: string }>(
+      `SELECT d.id, d.title, d.doc_type, d.doc_date, d.amount_minor, d.currency, da.relation
+       FROM document_assets da JOIN documents d ON d.id = da.document_id
+       WHERE da.asset_id = ? AND d.deleted_at IS NULL
+       ORDER BY COALESCE(d.doc_date, d.created_at) DESC`,
+      assetId
+    ),
+    db.getAllAsync<ServiceLogRow>(
+      `SELECT * FROM asset_service_logs WHERE asset_id = ? AND deleted_at IS NULL ORDER BY service_date DESC`,
+      assetId
+    ),
+  ]);
+  return { asset, warranties, linkedDocuments, serviceLogs };
+}
+
+export async function addAssetWarranty(
+  db: SQLiteDatabase,
+  input: {
+    assetId: string;
+    componentName: string;
+    warrantyType: 'manufacturer' | 'extended' | 'amc' | 'component';
+    startDate: number;
+    endDate: number;
+    provider?: string | null;
+    claimContact?: string | null;
+  }
+): Promise<string> {
+  const id = uuidv7();
+  const now = Date.now();
+  await db.runAsync(
+    `INSERT INTO asset_warranties (id, asset_id, warranty_type, component_name, start_date, end_date, provider, claim_contact, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    input.assetId,
+    input.warrantyType,
+    input.componentName,
+    input.startDate,
+    input.endDate,
+    input.provider ?? null,
+    input.claimContact ?? null,
+    now,
+    now
+  );
+  return id;
+}
+
+export async function addAssetServiceLog(
+  db: SQLiteDatabase,
+  input: {
+    assetId: string;
+    serviceDate: number;
+    serviceCenter?: string | null;
+    issueSummary: string;
+    costMinor: number;
+    currency: CurrencyCode;
+    underWarranty: boolean;
+    nextServiceDue?: number | null;
+  }
+): Promise<string> {
+  const id = uuidv7();
+  const now = Date.now();
+  await db.runAsync(
+    `INSERT INTO asset_service_logs (id, asset_id, service_date, service_center, issue_summary, cost_minor, currency, under_warranty, next_service_due, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    input.assetId,
+    input.serviceDate,
+    input.serviceCenter ?? null,
+    input.issueSummary,
+    input.costMinor,
+    input.currency,
+    input.underWarranty ? 1 : 0,
+    input.nextServiceDue ?? null,
+    now,
+    now
+  );
+  return id;
+}
+
+export async function listTrashedDocuments(db: SQLiteDatabase): Promise<DocumentRow[]> {
+  return db.getAllAsync<DocumentRow>(
+    `SELECT * FROM documents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC`
+  );
+}
+
+export async function restoreTrashedDocument(db: SQLiteDatabase, documentId: string): Promise<void> {
+  const now = Date.now();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(`UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`, now, documentId);
+    const doc = await db.getFirstAsync<DocumentRow>(`SELECT * FROM documents WHERE id = ?`, documentId);
+    if (doc) {
+      const ext = await db.getFirstAsync<{ raw_text: string }>(
+        `SELECT raw_text FROM document_extractions WHERE document_id = ?`,
+        documentId
+      );
+      await db.runAsync(`DELETE FROM docs_fts WHERE document_id = ?`, documentId);
+      await db.runAsync(
+        `INSERT INTO docs_fts (document_id, title, merchant, doc_number, tax_id, notes, tags_text, raw_ocr_text)
+         VALUES (?, ?, ?, ?, ?, ?, '', ?)`,
+        doc.id,
+        doc.title,
+        doc.merchant ?? '',
+        doc.doc_number ?? '',
+        doc.tax_id ?? '',
+        doc.notes ?? '',
+        ext?.raw_text ?? ''
+      );
+    }
+  });
+}
+
+/**
+ * Permanently deletes a document row and returns its encrypted blob paths so caller deletes files.
+ */
+export async function permanentlyDeleteDocument(db: SQLiteDatabase, documentId: string): Promise<string[]> {
+  const files = await db.getAllAsync<{ relative_path: string }>(
+    `SELECT relative_path FROM document_files WHERE document_id = ?`,
+    documentId
+  );
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(`DELETE FROM docs_fts WHERE document_id = ?`, documentId);
+    await db.runAsync(`DELETE FROM documents WHERE id = ?`, documentId);
+  });
+  return files.map((f) => f.relative_path);
+}
+
+export async function listAllFilePaths(db: SQLiteDatabase): Promise<Array<{ relativePath: string }>> {
+  const rows = await db.getAllAsync<{ relative_path: string }>(`SELECT relative_path FROM document_files`);
+  return rows.map((r) => ({ relativePath: r.relative_path }));
+}
+
+export async function listDocumentFingerprints(db: SQLiteDatabase) {
+  return db.getAllAsync<{
+    id: string;
+    title: string;
+    merchant: string | null;
+    docNumber: string | null;
+    docDate: number | null;
+    amountMinor: number | null;
+    sourceHashSha256: string | null;
+    perceptualHash: string | null;
+  }>(
+    `SELECT id, title, merchant, doc_number AS docNumber, doc_date AS docDate,
+            amount_minor AS amountMinor, source_hash_sha256 AS sourceHashSha256,
+            perceptual_hash AS perceptualHash
+     FROM documents WHERE deleted_at IS NULL`
+  );
+}
+
+export async function assignReminderOsNotifId(
+  db: SQLiteDatabase,
+  reminderId: string,
+  osNotifId: string
+): Promise<void> {
+  await db.runAsync(`UPDATE reminders SET os_notif_id = ? WHERE id = ?`, osNotifId, reminderId);
+}
+

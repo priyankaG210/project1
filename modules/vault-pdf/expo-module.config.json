@@ -1,0 +1,9 @@
+{
+  "platforms": ["ios", "android"],
+  "ios": {
+    "modules": ["VaultPdfModule"]
+  },
+  "android": {
+    "modules": ["com.keepora.vaultpdf.VaultPdfModule"]
+  }
+}

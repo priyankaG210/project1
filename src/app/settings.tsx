@@ -56,10 +56,16 @@ export default function SettingsScreen() {
             Strict zero-knowledge Argon2id + AES-256-GCM archive protected by your passphrase and Emergency Recovery Key.
           </Text>
           <Pressable
-            onPress={() => setRecoveryKey(generateRecoveryKey())}
+            onPress={() => router.push('/backup' as never)}
             style={[styles.btn, { backgroundColor: theme.primary }]}
           >
-            <Text style={[styles.btnText, { color: theme.primaryText }]}>Generate Emergency Recovery Key</Text>
+            <Text style={[styles.btnText, { color: theme.primaryText }]}>Open Export & Restore (.vault)</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setRecoveryKey(generateRecoveryKey())}
+            style={[styles.outlineBtn, { borderColor: theme.border, backgroundColor: theme.surface }]}
+          >
+            <Text style={[styles.rowLabel, { color: theme.text }]}>Quick-Generate Recovery Key</Text>
           </Pressable>
           {recoveryKey ? (
             <View style={[styles.rkBox, { backgroundColor: theme.surface, borderColor: theme.warning }]}>
@@ -69,6 +75,12 @@ export default function SettingsScreen() {
               </Text>
             </View>
           ) : null}
+          <Pressable
+            onPress={() => router.push('/trash' as never)}
+            style={[styles.outlineBtn, { borderColor: theme.border, backgroundColor: theme.surface }]}
+          >
+            <Text style={[styles.rowLabel, { color: theme.text }]}>Trash & 30-Day Recovery →</Text>
+          </Pressable>
         </View>
 
         <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
