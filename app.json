@@ -1,25 +1,80 @@
 {
   "expo": {
-    "name": "keepora",
+    "name": "Keepora",
     "slug": "keepora",
+    "scheme": "keepora",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
-      "supportsTablet": true
+      "bundleIdentifier": "com.keepora.vault",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Keepora uses your camera to scan physical bills, warranties, and insurance documents offline.",
+        "NSPhotoLibraryUsageDescription": "Keepora lets you import document photos into your encrypted local vault.",
+        "NSFaceIDUsageDescription": "Keepora uses Face ID to lock and protect your private encrypted documents."
+      }
     },
     "android": {
+      "package": "com.keepora.vault",
+      "allowBackup": false,
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#4F46E5",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "CAMERA",
+        "POST_NOTIFICATIONS",
+        "USE_BIOMETRIC",
+        "USE_FINGERPRINT",
+        "RECEIVE_BOOT_COMPLETED"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true,
+          "enableFTS": true
+        }
+      ],
+      "expo-secure-store",
+      "expo-sharing",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow Keepora to unlock your encrypted document vault with Face ID."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Allow Keepora to scan bills and receipts using your camera.",
+          "photosPermission": "Allow Keepora to import document images into your encrypted vault."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#4F46E5",
+          "defaultChannel": "keepora-reminders"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "cloudBackupProvider": "cloudflare-r2",
+      "cloudBackupDefaultEnabled": false
     }
   }
 }

@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseDocumentText } from '../src/extraction/parser';
+import { detectDuplicates, dHashHammingDistance } from '../src/extraction/dedupe';
+import { EncryptedPdfError, runOnDeviceExtraction } from '../src/extraction/pipeline';
+import { parseLocaleDate } from '../src/utils/dates';
+import { formatMinorAmount, parseAmountToMinor } from '../src/utils/currency';
+
+test('extracts Croma multi-asset GST invoice and tiered component warranties', () => {
+  const sample = `TAX INVOICE
+Infiniti Retail Ltd - Croma
+GSTIN: 29AABCI1234F1Z5
+Invoice Number: CRM-2026-88412
+Invoice Date: 15/06/2026
+LG 1.5T Dual Inverter AC 1 42,990.00
+V-Guard Stabilizer VG-400 1 3,200.00
+Warranty: 1 year comprehensive warranty, 5 years PCB warranty, 10 years compressor warranty
+Grand Total: ₹46,190.00`;
+
+  const res = parseDocumentText(sample, { engine: 'pdf_text', defaultCurrency: 'INR', dateFormatPref: 'DMY' });
+
+  assert.equal(res.docType, 'invoice');
+  assert.equal(res.templateId, 'in_croma_invoice_v1');
+  assert.equal(res.currency, 'INR');
+  assert.equal(res.fields.merchant.value, 'Croma');
+  assert.equal(res.fields.docNumber.value, 'CRM-2026-88412');
+  assert.equal(res.fields.docDate.value, '2026-06-15');
+  assert.equal(res.fields.taxId.value, '29AABCI1234F1Z5');
+  assert.equal(res.fields.totalAmount.value, 4619000);
+
+  assert.equal(res.lineItems.length, 2);
+  assert.equal(res.lineItems[0].unitPriceMinor, 4299000);
+  assert.equal(res.lineItems[1].unitPriceMinor, 320000);
+
+  assert.ok(res.warrantyHints.length >= 3);
+  const durations = res.warrantyHints.map((w) => w.durationMonths).sort((a, b) => a - b);
+  assert.deepEqual(durations, [12, 60, 120]);
+});
+
+test('extracts Star Health insurance policy fields', () => {
+  const policy = `Star Health and Allied Insurance Co Ltd
+Policy Number: P/121100/01/2026/004421
+Sum Insured: ₹10,00,000
+Policy Start Date: 15/11/2026
+Policy Expiry Date: 14/11/2027
+Total Premium: ₹24,800.00
+IRDAI Regn No 129`;
+
+  const res = parseDocumentText(policy);
+  assert.equal(res.docType, 'insurance');
+  assert.equal(res.templateId, 'in_star_health_policy_v1');
+  assert.equal(res.fields.docNumber.value, 'P/121100/01/2026/004421');
+  assert.equal(res.fields.docDate.value, '2026-11-15');
+  assert.equal(res.fields.expiryDate.value, '2027-11-14');
+  assert.equal(res.fields.totalAmount.value, 2480000);
+});
+
+test('handles ambiguous numeric dates and EU/US/UK currency formats', () => {
+  const ambig = parseLocaleDate('03/04/2026', 'DMY');
+  assert.ok(ambig?.ambiguous);
+  assert.equal(ambig?.isoDate, '2026-04-03');
+  assert.ok((ambig?.confidence ?? 1) < 0.85);
+
+  const ambigUS = parseLocaleDate('03/04/2026', 'MDY');
+  assert.equal(ambigUS?.isoDate, '2026-03-04');
+
+  assert.equal(parseAmountToMinor('1.299,50 €'), 129950);
+  assert.equal(parseAmountToMinor('1,24,990.00'), 12499000);
+  assert.equal(formatMinorAmount(129900, 'USD', { hideDecimalsIfWhole: true }), '$1,299');
+});
+
+test('detects exact SHA-256 and near duplicates', () => {
+  const existing = [
+    {
+      id: 'd1',
+      title: 'Croma AC Invoice',
+      merchant: 'Croma',
+      docNumber: 'CRM-88412',
+      docDate: Date.UTC(2026, 5, 15),
+      amountMinor: 4619000,
+      sourceHashSha256: 'abc123',
+      perceptualHash: 'ffffffff00000000',
+    },
+  ];
+
+  const exact = detectDuplicates({ sourceHashSha256: 'abc123' }, existing);
+  assert.equal(exact[0]?.kind, 'exact_file');
+  assert.equal(exact[0]?.confidence, 1.0);
+
+  const nearKey = detectDuplicates({ merchant: 'croma', docNumber: 'CRM88412' }, existing);
+  assert.equal(nearKey[0]?.kind, 'near_invoice_key');
+
+  assert.equal(dHashHammingDistance('ffffffff00000000', 'fffffffe00000000'), 1);
+  const nearImg = detectDuplicates({ perceptualHash: 'fffffffe00000000' }, existing);
+  assert.equal(nearImg[0]?.kind, 'near_image_hash');
+});
+
+test('pipeline prefers PDF text layer and throws EncryptedPdfError when locked', async () => {
+  let ocrCalled = false;
+  const mockOcr = {
+    engineName: 'mlkit' as const,
+    recognizeImages: async () => {
+      ocrCalled = true;
+      return { text: 'Tax Invoice\nGrand Total: ₹500.00', averageConfidence: 0.9 };
+    },
+  };
+
+  // Case 1: Encrypted PDF with no password throws immediately
+  await assert.rejects(
+    () =>
+      runOnDeviceExtraction({
+        uri: 'file:///policy.pdf',
+        mimeType: 'application/pdf',
+        pdfAdapter: {
+          inspect: async () => ({ pageCount: 2, isEncrypted: true, extractedText: '' }),
+          unlockInMemory: async () => new Uint8Array(),
+          rasterizePages: async () => [],
+        },
+        ocrAdapter: mockOcr,
+      }),
+    EncryptedPdfError
+  );
+
+  // Case 2: Digital PDF with embedded text skips OCR completely
+  const textRes = await runOnDeviceExtraction({
+    uri: 'file:///digital.pdf',
+    mimeType: 'application/pdf',
+    pdfAdapter: {
+      inspect: async () => ({
+        pageCount: 1,
+        isEncrypted: false,
+        extractedText: 'Tax Invoice Amazon Seller Services amazon.in Invoice Number: IN-999111 Invoice Date: 20/08/2026 TOTAL: ₹1,499.00',
+      }),
+      unlockInMemory: async () => new Uint8Array(),
+      rasterizePages: async () => [],
+    },
+    ocrAdapter: mockOcr,
+  });
+  assert.equal(ocrCalled, false);
+  assert.equal(textRes.engine, 'pdf_text');
+  assert.equal(textRes.fields.merchant.value, 'Amazon India');
+});
