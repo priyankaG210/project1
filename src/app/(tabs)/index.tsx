@@ -87,7 +87,7 @@ export default function HomeScreen() {
         <View style={styles.kpiGrid}>
           <KpiCard label="Documents" value={String(stats.totalDocuments)} accent={theme.primary} theme={theme} />
           <KpiCard label="Active Warranties" value={String(stats.activeWarranties)} accent={theme.success} theme={theme} />
-          <KpiCard label="Expiring (<30days)" value={String(stats.expiringWarranties30d)} accent={theme.warning} theme={theme} />
+          <KpiCard label="Expiring (< 30days)" value={String(stats.expiringWarranties30d)} accent={theme.warning} theme={theme} />
           <KpiCard label="Alerts Due" value={String(stats.dueRemindersCount)} accent={theme.danger} theme={theme} />
         </View>
 
