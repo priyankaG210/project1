@@ -1,3 +1,4 @@
+import '@/crypto/polyfill';
 import React from 'react';
 import { AppState, AppStateStatus, ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Stack } from 'expo-router';
@@ -29,7 +30,11 @@ export default function RootLayout() {
           openEncryptedVaultDb({ allowUnencryptedDevFallback: __DEV__ }),
           getOrCreateDeviceId(),
         ]);
-        await configureNotificationCategories();
+        try {
+          await configureNotificationCategories();
+        } catch {
+          // Non-fatal: Expo Go on Android may restrict notification channels/categories
+        }
         if (active) {
           setBooted({ cipherVersion, onboardingComplete: true, deviceId });
         }

@@ -31,8 +31,13 @@ export async function openEncryptedVaultDb(options?: {
   const raw = await SQLite.openDatabaseAsync(DB_FILE_NAME);
 
   // Verify SQLCipher is actually compiled into this binary
-  const cipherRow = await raw.getFirstAsync<{ cipher_version?: string }>('PRAGMA cipher_version;');
-  const cipherVersion = cipherRow?.cipher_version ?? '';
+  let cipherVersion = '';
+  try {
+    const cipherRow = await raw.getFirstAsync<{ cipher_version?: string }>('PRAGMA cipher_version;');
+    cipherVersion = cipherRow?.cipher_version ?? '';
+  } catch {
+    cipherVersion = '';
+  }
 
   if (!cipherVersion) {
     if (!options?.allowUnencryptedDevFallback) {
