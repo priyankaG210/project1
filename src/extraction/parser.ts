@@ -126,6 +126,122 @@ export function extractLineItems(text: string): DetectedLineItem[] {
   return items;
 }
 
+const AMOUNT_LABEL_PRIORITIES: Array<{ pattern: RegExp; confidence: number }> = [
+  { pattern: /\b(?:Grand\s*Total|Net\s*Payable|Invoice\s*Value|Invoice\s*Total|Amount\s*Payable|Total\s*Amount\s*Payable|Total\s*Amount|Total\s*Premium|Amount\s*Paid|Balance\s*Due|Amount\s*Due|Bill\s*Amount|Net\s*Total)\b/i, confidence: 0.9 },
+  { pattern: /\bTotal\b/i, confidence: 0.78 },
+];
+
+const EXCLUDED_TOTAL_LINE_RE =
+  /\b(?:sub\s*total|total\s*tax|total\s*gst|total\s*cgst|total\s*sgst|total\s*igst|total\s*vat|total\s*discount|total\s*savings|total\s*qty|total\s*quantity|total\s*items?|total\s*weight|total\s*mrp|total\s*shipping|total\s*delivery)\b/i;
+
+const AMOUNT_ONLY_LINE_RE = /^[₹$€£\s\d,.\-()]+(?:(?:INR|RS\.?|USD|EUR|GBP)[\s.]*)?$/i;
+
+function extractMoneyCandidates(fragment: string): Array<{ minor: number; raw: string; hasCurrencyOrDecimal: boolean }> {
+  const re =
+    /(?:([₹$€£])|\b(INR|Rs\.?|USD|EUR|GBP)\b)?\s*(\d{1,3}(?:,\d{2,3})+(?:\.\d{2})?|\d{1,3}(?:\.\d{3})+,\d{2}|\d+(?:\.\d{2})?)/gi;
+  const out: Array<{ minor: number; raw: string; hasCurrencyOrDecimal: boolean }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(fragment)) !== null) {
+    const numStr = m[3];
+    // Avoid picking percentages or 4-digit years/codes unless they have currency/decimals/commas
+    const after = fragment.slice(m.index + m[0].length, m.index + m[0].length + 2);
+    if (after.startsWith('%')) continue;
+    const hasCurrencyOrDecimal = Boolean(m[1] || m[2] || numStr.includes('.') || numStr.includes(','));
+    const minor = parseAmountToMinor(numStr);
+    if (minor !== null && minor > 0) {
+      out.push({ minor, raw: m[0].trim(), hasCurrencyOrDecimal });
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts final `totalAmount` (and optional `taxAmount`) across the full document.
+ * Specifically handles multi-column invoice TOTAL rows like Amazon India:
+ *   "TOTAL: ₹7,045.80 ₹46,190.00"  or  "TOTAL:\n₹7,045.80\n₹46,190.00"
+ * where tax amount appears BEFORE the final payable amount.
+ */
+function extractTotalAndTaxAmounts(text: string): {
+  total?: { minor: number; rawMatch: string; confidence: number };
+  tax?: { minor: number; rawMatch: string; confidence: number };
+} {
+  const result: {
+    total?: { minor: number; rawMatch: string; confidence: number };
+    tax?: { minor: number; rawMatch: string; confidence: number };
+  } = {};
+
+  // 1. Capture explicitly labeled tax amount if present (helps surface tax & disambiguate)
+  const taxLineMatch = text.match(
+    /(?:Total\s*Tax(?:\s*Amount)?|Tax\s*Amount|GST\s*Amount)\s*[:\-]?\s*([₹$€£Rs.\s]*[\d,]+(?:\.\d{2})?)/i
+  );
+  if (taxLineMatch) {
+    const minor = parseAmountToMinor(taxLineMatch[1]);
+    if (minor !== null && minor > 0) {
+      result.tax = { minor, rawMatch: taxLineMatch[0].trim(), confidence: 0.86 };
+    }
+  }
+
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // 2. Priority scan across entire document so Grand Total/Invoice Value always beats plain Total
+  for (const prio of AMOUNT_LABEL_PRIORITIES) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (EXCLUDED_TOTAL_LINE_RE.test(line)) continue;
+
+      const labelMatch = line.match(prio.pattern);
+      if (!labelMatch || labelMatch.index === undefined) continue;
+
+      // Avoid matching words like "Subtotal" on plain "Total" rule
+      if (labelMatch[0].toLowerCase() === 'total' && /sub\s*$/i.test(line.slice(0, labelMatch.index))) {
+        continue;
+      }
+
+      const afterLabel = line.slice(labelMatch.index + labelMatch[0].length).replace(/^[:\-\s]+/, '');
+      let candidates = extractMoneyCandidates(afterLabel);
+
+      // Handle OCR line wrap where amounts sit on the next 1-2 amount-only lines (e.g. Amazon PDF)
+      if (candidates.length === 0) {
+        const gathered: typeof candidates = [];
+        for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+          const nextLine = lines[j];
+          if (!AMOUNT_ONLY_LINE_RE.test(nextLine)) break;
+          gathered.push(...extractMoneyCandidates(nextLine));
+          if (gathered.length >= 2) break;
+        }
+        candidates = gathered;
+      }
+
+      if (candidates.length === 0) continue;
+
+      // Prefer tokens with currency symbol, comma, or decimal (skips qty counts like "TOTAL: 2 ₹7,045.80 ₹46,190.00")
+      const monetary = candidates.filter((c) => c.hasCurrencyOrDecimal);
+      const pool = monetary.length > 0 ? monetary : candidates;
+
+      // Pick the LAST (rightmost / final payable) amount when tax comes before total
+      const finalAmt = pool[pool.length - 1];
+      result.total = {
+        minor: finalAmt.minor,
+        rawMatch: `${labelMatch[0]}: ${finalAmt.raw}`,
+        confidence: prio.confidence,
+      };
+
+      // If 2+ amounts appeared on the TOTAL row and the preceding one is smaller, treat it as tax
+      if (!result.tax && pool.length >= 2 && pool[pool.length - 2].minor < finalAmt.minor) {
+        const taxCandidate = pool[pool.length - 2];
+        result.tax = {
+          minor: taxCandidate.minor,
+          rawMatch: taxCandidate.raw,
+          confidence: 0.8,
+        };
+      }
+      return result;
+    }
+  }
+
+  return result;
+}
+
 export interface ParseOptions {
   engine?: ExtractionResult['engine'];
   defaultCurrency?: CurrencyCode;
@@ -232,11 +348,21 @@ export function parseDocumentText(rawText: string, opts: ParseOptions = {}): Ext
     }
   }
 
-  if (!fields.totalAmount) {
-    const m = text.match(/(?:Grand\s*Total|Total\s*Payable|Amount\s*Paid|Total\s*Premium|Net\s*Total|Total)\s*[:\-]?\s*[₹$€£Rs.\s]*(\d{1,3}(?:,\d{2,3})*(?:\.\d{2})?)/i);
-    if (m) {
-      const minor = parseAmountToMinor(m[1]);
-      if (minor !== null) fields.totalAmount = makeField('totalAmount', minor, 0.76, 'regex', { rawMatch: m[0] });
+  if (!fields.totalAmount || !fields.taxAmount) {
+    const amounts = extractTotalAndTaxAmounts(text);
+    if (!fields.totalAmount && amounts.total) {
+      fields.totalAmount = makeField(
+        'totalAmount',
+        amounts.total.minor,
+        template ? Math.max(0.9, amounts.total.confidence) : amounts.total.confidence,
+        template ? 'template' : 'regex',
+        { rawMatch: amounts.total.rawMatch }
+      );
+    }
+    if (!fields.taxAmount && amounts.tax) {
+      fields.taxAmount = makeField('taxAmount', amounts.tax.minor, amounts.tax.confidence, 'regex', {
+        rawMatch: amounts.tax.rawMatch,
+      });
     }
   }
 

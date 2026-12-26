@@ -19,7 +19,6 @@ export const MERCHANT_TEMPLATES: MerchantTemplate[] = [
       docNumber: { pattern: 'Invoice\\s*(?:Number|No\\.?)\\s*[:\\-]?\\s*([A-Z0-9\\-/]{6,28})', flags: 'i', confidence: 0.94 },
       docDate: { pattern: 'Invoice\\s*Date\\s*[:\\-]?\\s*(\\d{1,2}[./\\-]\\d{1,2}[./\\-]\\d{2,4})', flags: 'i', formatHint: 'DMY', confidence: 0.94 },
       taxId: { pattern: 'GST(?:IN|\\s*Registration\\s*No\\.?)\\s*[:\\-]?\\s*([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])', flags: 'i', confidence: 0.96 },
-      totalAmount: { pattern: '(?:TOTAL|Grand\\s*Total|Invoice\\s*Value)\\s*[:\\-]?\\s*[₹Rs.\\s]*([\\d,]+(?:\\.\\d{2})?)', flags: 'i', confidence: 0.92 },
     },
   },
   {

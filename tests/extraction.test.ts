@@ -161,3 +161,56 @@ test('pipeline prefers PDF text layer and throws EncryptedPdfError when locked',
   assert.equal(ocrFallbackRes.engine, 'mlkit');
   assert.equal(ocrFallbackRes.fields.totalAmount.value, 50000);
 });
+
+test('extracts final amount (not tax) on Amazon India bills where tax comes first', () => {
+  // Same-line table format: TOTAL: <tax> <final>
+  const amazonSameLine = `Tax Invoice/Bill of Supply/Cash Memo
+Amazon Seller Services Pvt Ltd
+amazon.in
+Order Number: 405-1234567-8901234
+Invoice Number: IN-44556677
+Invoice Date: 18/12/2026
+GST Registration No: 29AABCA1234F1Z5
+TOTAL: ₹7,045.80 ₹46,190.00
+Amount in Words: Forty Six Thousand One Hundred Ninety Only`;
+
+  const res1 = parseDocumentText(amazonSameLine, { engine: 'pdf_text' });
+  assert.equal(res1.templateId, 'in_amazon_invoice_v1');
+  assert.equal(res1.fields.totalAmount.value, 4619000);
+  assert.equal(res1.fields.taxAmount?.value, 704580);
+
+  // OCR line-wrapped format: Total Tax line earlier + qty + tax + final amount
+  const amazonWrapped = `Tax Invoice
+Amazon Seller Services Pvt Ltd
+Order Number: 405-9999999-1111111
+Invoice Number: IN-99887766
+Invoice Date: 20/12/2026
+Total Tax Amount: ₹228.66
+TOTAL:
+₹228.66
+₹1,499.00
+Amount in Words: One Thousand Four Hundred Ninety Nine Only`;
+
+  const res2 = parseDocumentText(amazonWrapped, { engine: 'mlkit' });
+  assert.equal(res2.fields.totalAmount.value, 149900);
+  assert.equal(res2.fields.taxAmount?.value, 22866);
+});
+
+test('generic extractor ignores Subtotal/Total Tax and parses un-commad amounts', () => {
+  const bill = `Local Electronics Mart
+Subtotal: 39144.07
+Total Tax: 7045.93
+Grand Total: 46190.00`;
+
+  const res = parseDocumentText(bill);
+  assert.equal(res.fields.totalAmount.value, 4619000);
+  assert.equal(res.fields.taxAmount?.value, 704593);
+
+  const qtyBill = `Retail Store
+Total Qty: 3
+Total: 2 ₹360.00 ₹2,360.00`;
+
+  const res2 = parseDocumentText(qtyBill);
+  assert.equal(res2.fields.totalAmount.value, 236000);
+  assert.equal(res2.fields.taxAmount?.value, 36000);
+});
