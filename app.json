@@ -67,7 +67,8 @@
           "color": "#4F46E5",
           "defaultChannel": "keepora-reminders"
         }
-      ]
+      ],
+      "expo-font"
     ],
     "experiments": {
       "typedRoutes": true
