@@ -8,6 +8,7 @@ import {
   wrapKeySlot,
 } from '../crypto/envelope';
 import { getOrCreateFileKekHex } from '../crypto/keyManager';
+import { buildSafeTempFilename } from '../utils/files';
 import { uuidv7 } from '../utils/id';
 
 const VAULT_DIR_NAME = 'keepora_vault';
@@ -172,11 +173,12 @@ export function deleteEncryptedBlob(relativePath: string): void {
  */
 export async function writeEphemeralPlaintextFile(params: {
   filename: string;
+  mimeType?: string | null;
   bytes: Uint8Array;
 }): Promise<File> {
   const dir = getEphemeralDir();
   ensureDir(dir);
-  const safeName = params.filename.replace(/[^A-Za-z0-9._\- ]/g, '_').slice(0, 80) || 'document';
+  const safeName = buildSafeTempFilename(params.filename, params.mimeType);
   const tempFile = new File(dir, `${Date.now()}_${safeName}`);
   tempFile.create({ intermediates: true, overwrite: true });
   await tempFile.write(params.bytes);

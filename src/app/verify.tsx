@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { openEncryptedVaultDb } from '@/db/client';
@@ -16,6 +16,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { useTheme } from '@/hooks/useTheme';
 import { addMonthsClamped, parseLocaleDate } from '@/utils/dates';
 import { formatMinorAmount, parseAmountToMinor } from '@/utils/currency';
+import { normalizeMimeType } from '@/utils/files';
 import { RADIUS, SPACING } from '@/constants/theme';
 
 export default function VerifyScreen() {
@@ -97,6 +98,7 @@ export default function VerifyScreen() {
       const amountMinor = parseAmountToMinor(amountInput);
 
       // Encrypt actual document bytes into app-private blob store (envelope DEK wrapped by File KEK)
+      const normalizedMime = normalizeMimeType(pending.mimeType, pending.originalName);
       let encryptedFileMeta;
       const isVirtual =
         pending.sourceUri.startsWith('sample://') || pending.sourceUri.startsWith('paste://');
@@ -104,16 +106,16 @@ export default function VerifyScreen() {
         const stored = await encryptAndStoreBlob(pending.unlockedPdfBytes);
         encryptedFileMeta = {
           ...stored,
-          mimeType: pending.mimeType,
+          mimeType: normalizedMime,
           originalName: pending.originalName,
           wasPwdLocked: true,
           storedUnlocked: true,
         };
-      } else if (!isVirtual && pending.sourceUri.startsWith('file://')) {
+      } else if (!isVirtual && pending.sourceUri.length > 0) {
         const stored = await encryptAndStoreFromUri(pending.sourceUri);
         encryptedFileMeta = {
           ...stored,
-          mimeType: pending.mimeType,
+          mimeType: normalizedMime,
           originalName: pending.originalName,
           wasPwdLocked: pending.wasPwdLocked,
           storedUnlocked: pending.storedUnlocked ?? true,
@@ -210,6 +212,8 @@ export default function VerifyScreen() {
       bumpDbRevision();
       setPendingCapture(null);
       router.replace(`/document/${docId}` as never);
+    } catch (err) {
+      Alert.alert('Could not save document', err instanceof Error ? err.message : 'Please try again.');
     } finally {
       setSaving(false);
     }

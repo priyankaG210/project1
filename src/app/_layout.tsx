@@ -49,17 +49,26 @@ export default function RootLayout() {
     };
   }, [setBooted]);
 
-  // Enforce biometric auto-lock and wipe decrypted share cache on backgrounding
+  // Enforce biometric auto-lock and wipe decrypted share cache safely
   React.useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
       const store = useAppStore.getState();
       if (nextState === 'background' || nextState === 'inactive') {
-        wipeEphemeralCache();
+        // Do NOT delete the decrypted temp file while handing off to an external PDF viewer / share sheet
+        if (!store.externalViewerActive) {
+          wipeEphemeralCache();
+        }
         store.recordBackgrounded();
-      } else if (nextState === 'active' && store.lock.biometricEnabled) {
-        const bgAt = store.lock.lastBackgroundedAt;
-        if (bgAt && Date.now() - bgAt >= store.lock.lockTimeoutSec * 1000) {
-          setLocked(true);
+      } else if (nextState === 'active') {
+        if (store.externalViewerActive) {
+          // User returned from external viewer — safe to scrub temp plaintext now
+          store.setExternalViewerActive(false);
+          wipeEphemeralCache();
+        } else if (store.lock.biometricEnabled) {
+          const bgAt = store.lock.lastBackgroundedAt;
+          if (bgAt && Date.now() - bgAt >= store.lock.lockTimeoutSec * 1000) {
+            setLocked(true);
+          }
         }
       }
     });

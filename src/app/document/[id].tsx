@@ -1,6 +1,9 @@
 import React from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  Image,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -25,6 +28,8 @@ import {
   wipeEphemeralCache,
   writeEphemeralPlaintextFile,
 } from '@/storage/blobStore';
+import { uint8ToBase64 } from '@/storage/vaultPayload';
+import { isImageMimeType, normalizeMimeType } from '@/utils/files';
 import { useAppStore } from '@/store/useAppStore';
 import { useTheme } from '@/hooks/useTheme';
 import { formatMinorAmount } from '@/utils/currency';
@@ -37,6 +42,7 @@ export default function DocumentDetailScreen() {
   const dateFormat = useAppStore((s) => s.dateFormat);
   const dbRevision = useAppStore((s) => s.dbRevision);
   const bumpDbRevision = useAppStore((s) => s.bumpDbRevision);
+  const setExternalViewerActive = useAppStore((s) => s.setExternalViewerActive);
 
   const [bundle, setBundle] = React.useState<DocumentDetailBundle | null>(null);
   const [editing, setEditing] = React.useState(false);
@@ -45,6 +51,13 @@ export default function DocumentDetailScreen() {
   const [editNotes, setEditNotes] = React.useState('');
   const [showOcr, setShowOcr] = React.useState(false);
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
+  const [openingFileId, setOpeningFileId] = React.useState<string | null>(null);
+
+  // In-memory image preview modal (zero plaintext written to disk!)
+  const [imagePreview, setImagePreview] = React.useState<{
+    file: DocumentFileRow;
+    dataUri: string;
+  } | null>(null);
 
   React.useEffect(() => {
     if (!id) return;
@@ -64,45 +77,84 @@ export default function DocumentDetailScreen() {
     };
   }, [id, dbRevision]);
 
-  const decryptToTemp = async (f: DocumentFileRow) => {
-    const bytes = await readDecryptedBlob({
+  const decryptFileBytes = async (f: DocumentFileRow) => {
+    return readDecryptedBlob({
       fileId: f.id,
       relativePath: f.relative_path,
       fileKeyWrap: f.file_key_wrap,
       cipherNonce: f.cipher_nonce,
     });
-    return writeEphemeralPlaintextFile({ filename: f.original_name, bytes });
   };
 
   const handlePreview = async (f: DocumentFileRow) => {
+    const mime = normalizeMimeType(f.mime_type, f.original_name);
+    setOpeningFileId(f.id);
+    setStatusMsg(null);
     try {
-      setStatusMsg('Decrypting into ephemeral cache…');
-      const tempFile = await decryptToTemp(f);
-      if (await tempFile.canPreview({ mimeType: f.mime_type })) {
-        await tempFile.preview({ title: f.original_name, mimeType: f.mime_type });
+      const bytes = await decryptFileBytes(f);
+
+      // Images open straight inside Keepora from memory — no temp file, no external viewer race
+      if (isImageMimeType(mime, f.original_name)) {
+        const b64 = uint8ToBase64(bytes);
+        setImagePreview({ file: f, dataUri: `data:${mime};base64,${b64}` });
+        return;
+      }
+
+      // PDFs & other documents: guard cache against AppState wipe while external viewer opens
+      setExternalViewerActive(true);
+      const tempFile = await writeEphemeralPlaintextFile({
+        filename: f.original_name,
+        mimeType: mime,
+        bytes,
+      });
+
+      const canOpen = await tempFile.canPreview({ mimeType: mime }).catch(() => false);
+      if (canOpen) {
+        await tempFile.preview({ title: f.original_name, mimeType: mime });
+      } else if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(tempFile.uri, {
+          mimeType: mime,
+          dialogTitle: `Open ${f.original_name}`,
+        });
       } else {
-        setStatusMsg('Device cannot preview this file type directly. Try Share Copy.');
+        setExternalViewerActive(false);
+        wipeEphemeralCache();
+        setStatusMsg('No PDF/document viewer installed on this phone. Install Google PDF Viewer or Adobe Acrobat.');
       }
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Preview failed.');
+      setExternalViewerActive(false);
+      wipeEphemeralCache();
+      setStatusMsg(err instanceof Error ? `Unable to open file: ${err.message}` : 'Unable to open file.');
+    } finally {
+      setOpeningFileId(null);
     }
   };
 
   const handleShare = async (f: DocumentFileRow) => {
+    const mime = normalizeMimeType(f.mime_type, f.original_name);
+    setOpeningFileId(f.id);
+    setStatusMsg(null);
     try {
-      const tempFile = await decryptToTemp(f);
+      const bytes = await decryptFileBytes(f);
+      setExternalViewerActive(true);
+      const tempFile = await writeEphemeralPlaintextFile({
+        filename: f.original_name,
+        mimeType: mime,
+        bytes,
+      });
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(tempFile.uri, {
-          mimeType: f.mime_type,
+          mimeType: mime,
           dialogTitle: `Share ${f.original_name}`,
         });
       }
-      // Wipe decrypted plaintext from temp cache right after share sheet returns
-      wipeEphemeralCache();
-      setStatusMsg('Shared copy wiped from temporary cache.');
+      setStatusMsg('Temporary decrypted copy will be cleared when you return.');
     } catch (err) {
+      setExternalViewerActive(false);
       wipeEphemeralCache();
-      setStatusMsg(err instanceof Error ? err.message : 'Share failed.');
+      setStatusMsg(err instanceof Error ? `Share failed: ${err.message}` : 'Share failed.');
+    } finally {
+      setOpeningFileId(null);
     }
   };
 
@@ -227,25 +279,39 @@ export default function DocumentDetailScreen() {
           {bundle.files.length === 0 ? (
             <Text style={[styles.muted, { color: theme.textMuted }]}>Metadata-only record (no attached file).</Text>
           ) : (
-            bundle.files.map((f) => (
-              <View key={f.id} style={[styles.fileRow, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.fileName, { color: theme.text }]} numberOfLines={1}>
-                    🔒 {f.original_name}
-                  </Text>
-                  <Text style={[styles.muted, { color: theme.textMuted }]}>
-                    {Math.max(1, Math.round(f.byte_size / 1024))} KB · AES-256-GCM
-                    {f.was_pwd_locked ? ' · Unlocked in RAM' : ''}
-                  </Text>
-                </View>
-                <Pressable onPress={() => void handlePreview(f)} style={styles.iconAction}>
-                  <Ionicons name="eye-outline" size={20} color={theme.primary} />
+            bundle.files.map((f) => {
+              const isBusy = openingFileId === f.id;
+              return (
+                <Pressable
+                  key={f.id}
+                  onPress={() => void handlePreview(f)}
+                  disabled={isBusy}
+                  style={[styles.fileRow, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.fileName, { color: theme.text }]} numberOfLines={1}>
+                      🔒 {f.original_name}
+                    </Text>
+                    <Text style={[styles.muted, { color: theme.textMuted }]}>
+                      {Math.max(1, Math.round(f.byte_size / 1024))} KB · Tap to open
+                      {f.was_pwd_locked ? ' · Unlocked PDF' : ''}
+                    </Text>
+                  </View>
+                  {isBusy ? (
+                    <ActivityIndicator size="small" color={theme.primary} />
+                  ) : (
+                    <>
+                      <Pressable onPress={() => void handlePreview(f)} style={styles.iconAction} hitSlop={6}>
+                        <Ionicons name="eye-outline" size={20} color={theme.primary} />
+                      </Pressable>
+                      <Pressable onPress={() => void handleShare(f)} style={styles.iconAction} hitSlop={6}>
+                        <Ionicons name="share-outline" size={20} color={theme.primary} />
+                      </Pressable>
+                    </>
+                  )}
                 </Pressable>
-                <Pressable onPress={() => void handleShare(f)} style={styles.iconAction}>
-                  <Ionicons name="share-outline" size={20} color={theme.primary} />
-                </Pressable>
-              </View>
-            ))
+              );
+            })
           )}
         </View>
 
@@ -307,6 +373,49 @@ export default function DocumentDetailScreen() {
           </View>
         ) : null}
       </ScrollView>
+
+      {/* Full-Screen In-Memory Image Preview Modal */}
+      <Modal
+        visible={Boolean(imagePreview)}
+        transparent={false}
+        animationType="fade"
+        onRequestClose={() => setImagePreview(null)}
+      >
+        <SafeAreaView style={styles.previewSafe}>
+          <View style={styles.previewHeader}>
+            <Pressable onPress={() => setImagePreview(null)} hitSlop={10}>
+              <Ionicons name="close" size={26} color="#FFFFFF" />
+            </Pressable>
+            <Text style={styles.previewTitle} numberOfLines={1}>
+              {imagePreview?.file.original_name}
+            </Text>
+            <Pressable
+              onPress={() => {
+                const target = imagePreview?.file;
+                setImagePreview(null);
+                if (target) void handleShare(target);
+              }}
+              hitSlop={10}
+            >
+              <Ionicons name="share-outline" size={22} color="#FFFFFF" />
+            </Pressable>
+          </View>
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={styles.previewBody}
+            maximumZoomScale={4}
+            minimumZoomScale={1}
+          >
+            {imagePreview ? (
+              <Image
+                source={{ uri: imagePreview.dataUri }}
+                style={styles.previewImage}
+                resizeMode="contain"
+              />
+            ) : null}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -344,4 +453,9 @@ const styles = StyleSheet.create({
   linkRow: { flexDirection: 'row', alignItems: 'center', padding: SPACING.sm, borderRadius: RADIUS.md, borderWidth: 1 },
   remRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   ocrText: { fontSize: 12, fontFamily: 'monospace', lineHeight: 18 },
+  previewSafe: { flex: 1, backgroundColor: '#000000' },
+  previewHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: SPACING.lg, paddingVertical: SPACING.md, gap: 12 },
+  previewTitle: { flex: 1, color: '#FFFFFF', fontSize: 14, fontWeight: '600', textAlign: 'center' },
+  previewBody: { flexGrow: 1, justifyContent: 'center', alignItems: 'center' },
+  previewImage: { width: '100%', height: '100%', minHeight: 500 },
 });

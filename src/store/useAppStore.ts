@@ -40,6 +40,8 @@ interface AppStoreState {
 
   // Ephemeral UI draft (never persisted unencrypted)
   pendingCapture: PendingCaptureDraft | null;
+  // Prevents RootLayout from deleting decrypted temp file during external PDF/Share handoff
+  externalViewerActive: boolean;
   dbRevision: number; // Incremented on mutations to refresh queries
 
   // Actions
@@ -54,6 +56,7 @@ interface AppStoreState {
   setLockTimeoutSec: (sec: number) => void;
   recordBackgrounded: () => void;
   setPendingCapture: (draft: PendingCaptureDraft | null) => void;
+  setExternalViewerActive: (active: boolean) => void;
   bumpDbRevision: () => void;
 }
 
@@ -77,6 +80,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
   },
 
   pendingCapture: null,
+  externalViewerActive: false,
   dbRevision: 0,
 
   setBooted: ({ cipherVersion, onboardingComplete, deviceId }) =>
@@ -105,5 +109,6 @@ export const useAppStore = create<AppStoreState>((set) => ({
     set((s) => ({ lock: { ...s.lock, lastBackgroundedAt: Date.now() } })),
 
   setPendingCapture: (pendingCapture) => set({ pendingCapture }),
+  setExternalViewerActive: (externalViewerActive) => set({ externalViewerActive }),
   bumpDbRevision: () => set((s) => ({ dbRevision: s.dbRevision + 1 })),
 }));
