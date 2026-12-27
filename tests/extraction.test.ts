@@ -214,3 +214,60 @@ Total: 2 ₹360.00 ₹2,360.00`;
   assert.equal(res2.fields.totalAmount.value, 236000);
   assert.equal(res2.fields.taxAmount?.value, 36000);
 });
+
+test('sums totals and taxes across multiple entries/tables in one bill', () => {
+  const multiSellerAmazon = `Tax Invoice
+Amazon Seller Services Pvt Ltd
+amazon.in
+Order Number: 405-1111111-2222222
+Invoice Number: IN-1001
+Invoice Date: 18/12/2026
+TOTAL: ₹150.00 ₹1,000.00
+Amount in Words: One Thousand Only
+
+Tax Invoice
+Amazon Seller Services Pvt Ltd
+Invoice Number: IN-1002
+TOTAL:
+₹90.00
+₹600.00
+Amount in Words: Six Hundred Only`;
+
+  const res = parseDocumentText(multiSellerAmazon, { engine: 'pdf_text' });
+  assert.equal(res.fields.totalAmount.value, 160000);
+  assert.equal(res.fields.taxAmount?.value, 24000);
+  assert.match(res.fields.totalAmount.rawMatch ?? '', /Sum of 2 totals/);
+
+  // Two separate tables with IDENTICAL totals must still be summed
+  const sameAmtTables = `Amazon Seller Services amazon.in
+TOTAL: ₹180.00 ₹1,180.00
+TOTAL: ₹180.00 ₹1,180.00`;
+  const resSame = parseDocumentText(sameAmtTables);
+  assert.equal(resSame.fields.totalAmount.value, 236000);
+  assert.equal(resSame.fields.taxAmount?.value, 36000);
+
+  // Two DIFFERENT Tier-1 labels echoing the same single invoice total must NOT double-count
+  const echoedSingleBill = `Retail Store
+Grand Total: ₹1,180.00
+Amount Paid: ₹1,180.00`;
+  const resEcho = parseDocumentText(echoedSingleBill);
+  assert.equal(resEcho.fields.totalAmount.value, 118000);
+
+  // Multi-table Flipkart bill overrides single-match template regex
+  const multiFlipkart = `Flipkart Internet Pvt Ltd
+Invoice No: FKT-01
+Grand Total: ₹1,000.00
+Invoice No: FKT-02
+Grand Total: ₹500.00`;
+  const resFk = parseDocumentText(multiFlipkart);
+  assert.equal(resFk.templateId, 'in_flipkart_invoice_v1');
+  assert.equal(resFk.fields.totalAmount.value, 150000);
+
+  // Explicit Grand Total summary line takes priority over individual TOTAL rows (no double-count)
+  const withSummary = `Vendor
+TOTAL: ₹1,000.00
+TOTAL: ₹500.00
+Grand Total: ₹1,500.00`;
+  const resSummary = parseDocumentText(withSummary);
+  assert.equal(resSummary.fields.totalAmount.value, 150000);
+});

@@ -155,36 +155,61 @@ function extractMoneyCandidates(fragment: string): Array<{ minor: number; raw: s
   return out;
 }
 
+function normalizeLabelKey(label: string): string {
+  return label.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Extracts final `totalAmount` (and optional `taxAmount`) across the full document.
- * Specifically handles multi-column invoice TOTAL rows like Amazon India:
- *   "TOTAL: ₹7,045.80 ₹46,190.00"  or  "TOTAL:\n₹7,045.80\n₹46,190.00"
- * where tax amount appears BEFORE the final payable amount.
+ * - Handles multi-column invoice TOTAL rows like Amazon India:
+ *     "TOTAL: ₹7,045.80 ₹46,190.00"  or  "TOTAL:\n₹7,045.80\n₹46,190.00"
+ *   where tax amount appears BEFORE the final payable amount.
+ * - If multiple entries/tables exist at the highest matched priority tier
+ *   (e.g., multi-seller/multi-page Amazon PDF with multiple TOTAL: rows),
+ *   sums their final amounts (and per-table taxes).
+ * - Avoids double-counting when two DIFFERENT labels echo the same total
+ *   (e.g., "Grand Total: ₹1,180.00" and "Amount Paid: ₹1,180.00").
  */
 function extractTotalAndTaxAmounts(text: string): {
-  total?: { minor: number; rawMatch: string; confidence: number };
-  tax?: { minor: number; rawMatch: string; confidence: number };
+  total?: { minor: number; rawMatch: string; confidence: number; entryCount: number };
+  tax?: { minor: number; rawMatch: string; confidence: number; entryCount: number };
 } {
   const result: {
-    total?: { minor: number; rawMatch: string; confidence: number };
-    tax?: { minor: number; rawMatch: string; confidence: number };
+    total?: { minor: number; rawMatch: string; confidence: number; entryCount: number };
+    tax?: { minor: number; rawMatch: string; confidence: number; entryCount: number };
   } = {};
 
-  // 1. Capture explicitly labeled tax amount if present (helps surface tax & disambiguate)
-  const taxLineMatch = text.match(
-    /(?:Total\s*Tax(?:\s*Amount)?|Tax\s*Amount|GST\s*Amount)\s*[:\-]?\s*([₹$€£Rs.\s]*[\d,]+(?:\.\d{2})?)/i
-  );
-  if (taxLineMatch) {
-    const minor = parseAmountToMinor(taxLineMatch[1]);
+  // 1. Capture ALL explicitly labeled tax lines (supports multi-table bills)
+  const explicitTaxRe =
+    /(?:Total\s*Tax(?:\s*Amount)?|Tax\s*Amount|GST\s*Amount)\s*[:\-]?\s*([₹$€£Rs.\s]*(?:\d{1,3}(?:,\d{2,3})+(?:\.\d{2})?|\d{1,3}(?:\.\d{3})+,\d{2}|\d+(?:\.\d{2})?))/gi;
+  const explicitTaxes: Array<{ minor: number; raw: string }> = [];
+  let tm: RegExpExecArray | null;
+  while ((tm = explicitTaxRe.exec(text)) !== null) {
+    const minor = parseAmountToMinor(tm[1]);
     if (minor !== null && minor > 0) {
-      result.tax = { minor, rawMatch: taxLineMatch[0].trim(), confidence: 0.86 };
+      explicitTaxes.push({ minor, raw: tm[0].trim() });
     }
+  }
+  if (explicitTaxes.length > 0) {
+    const taxSum = explicitTaxes.reduce((acc, item) => acc + item.minor, 0);
+    result.tax = {
+      minor: taxSum,
+      rawMatch:
+        explicitTaxes.length > 1
+          ? `Sum of ${explicitTaxes.length} tax rows`
+          : explicitTaxes[0].raw,
+      confidence: 0.86,
+      entryCount: explicitTaxes.length,
+    };
   }
 
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
   // 2. Priority scan across entire document so Grand Total/Invoice Value always beats plain Total
   for (const prio of AMOUNT_LABEL_PRIORITIES) {
+    const totalMatches: Array<{ labelKey: string; label: string; minor: number; raw: string }> = [];
+    const inferredTaxes: Array<{ minor: number; raw: string }> = [];
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (EXCLUDED_TOTAL_LINE_RE.test(line)) continue;
@@ -199,14 +224,16 @@ function extractTotalAndTaxAmounts(text: string): {
 
       const afterLabel = line.slice(labelMatch.index + labelMatch[0].length).replace(/^[:\-\s]+/, '');
       let candidates = extractMoneyCandidates(afterLabel);
+      let consumedUntil = i;
 
-      // Handle OCR line wrap where amounts sit on the next 1-2 amount-only lines (e.g. Amazon PDF)
+      // Handle OCR line wrap where amounts sit on the next 1-3 amount-only lines (e.g. Amazon PDF)
       if (candidates.length === 0) {
         const gathered: typeof candidates = [];
         for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
           const nextLine = lines[j];
           if (!AMOUNT_ONLY_LINE_RE.test(nextLine)) break;
           gathered.push(...extractMoneyCandidates(nextLine));
+          consumedUntil = j;
           if (gathered.length >= 2) break;
         }
         candidates = gathered;
@@ -214,29 +241,69 @@ function extractTotalAndTaxAmounts(text: string): {
 
       if (candidates.length === 0) continue;
 
+      // Advance past any wrapped amount-only lines we consumed
+      i = consumedUntil;
+
       // Prefer tokens with currency symbol, comma, or decimal (skips qty counts like "TOTAL: 2 ₹7,045.80 ₹46,190.00")
       const monetary = candidates.filter((c) => c.hasCurrencyOrDecimal);
       const pool = monetary.length > 0 ? monetary : candidates;
 
       // Pick the LAST (rightmost / final payable) amount when tax comes before total
       const finalAmt = pool[pool.length - 1];
-      result.total = {
+      totalMatches.push({
+        labelKey: normalizeLabelKey(labelMatch[0]),
+        label: labelMatch[0],
         minor: finalAmt.minor,
-        rawMatch: `${labelMatch[0]}: ${finalAmt.raw}`,
-        confidence: prio.confidence,
-      };
+        raw: finalAmt.raw,
+      });
 
-      // If 2+ amounts appeared on the TOTAL row and the preceding one is smaller, treat it as tax
+      // If 2+ amounts appeared on this TOTAL row and the preceding one is smaller, treat it as tax
       if (!result.tax && pool.length >= 2 && pool[pool.length - 2].minor < finalAmt.minor) {
         const taxCandidate = pool[pool.length - 2];
-        result.tax = {
-          minor: taxCandidate.minor,
-          rawMatch: taxCandidate.raw,
-          confidence: 0.8,
-        };
+        inferredTaxes.push({ minor: taxCandidate.minor, raw: taxCandidate.raw });
       }
-      return result;
     }
+
+    if (totalMatches.length === 0) continue;
+
+    // Deduplicate echoed summary labels: e.g., "Grand Total: ₹1,180" + "Amount Paid: ₹1,180"
+    // while ALWAYS summing repeated identical labels (e.g., two separate "TOTAL:" tables, even with identical amounts).
+    const dedupedMatches: typeof totalMatches = [];
+    for (const entry of totalMatches) {
+      const echoedByDifferentLabel = dedupedMatches.some(
+        (prev) => prev.labelKey !== entry.labelKey && prev.minor === entry.minor
+      );
+      if (!echoedByDifferentLabel) {
+        dedupedMatches.push(entry);
+      }
+    }
+
+    const totalSum = dedupedMatches.reduce((acc, item) => acc + item.minor, 0);
+    const entryCount = dedupedMatches.length;
+    result.total = {
+      minor: totalSum,
+      rawMatch:
+        entryCount > 1
+          ? `Sum of ${entryCount} totals: ${dedupedMatches.map((m) => m.raw).join(' + ')}`
+          : `${dedupedMatches[0].label}: ${dedupedMatches[0].raw}`,
+      confidence: prio.confidence,
+      entryCount,
+    };
+
+    if (!result.tax && inferredTaxes.length > 0) {
+      const taxSum = inferredTaxes.reduce((acc, item) => acc + item.minor, 0);
+      result.tax = {
+        minor: taxSum,
+        rawMatch:
+          inferredTaxes.length > 1
+            ? `Sum of ${inferredTaxes.length} taxes: ${inferredTaxes.map((t) => t.raw).join(' + ')}`
+            : inferredTaxes[0].raw,
+        confidence: 0.8,
+        entryCount: inferredTaxes.length,
+      };
+    }
+
+    return result;
   }
 
   return result;
@@ -348,22 +415,20 @@ export function parseDocumentText(rawText: string, opts: ParseOptions = {}): Ext
     }
   }
 
-  if (!fields.totalAmount || !fields.taxAmount) {
-    const amounts = extractTotalAndTaxAmounts(text);
-    if (!fields.totalAmount && amounts.total) {
-      fields.totalAmount = makeField(
-        'totalAmount',
-        amounts.total.minor,
-        template ? Math.max(0.9, amounts.total.confidence) : amounts.total.confidence,
-        template ? 'template' : 'regex',
-        { rawMatch: amounts.total.rawMatch }
-      );
-    }
-    if (!fields.taxAmount && amounts.tax) {
-      fields.taxAmount = makeField('taxAmount', amounts.tax.minor, amounts.tax.confidence, 'regex', {
-        rawMatch: amounts.tax.rawMatch,
-      });
-    }
+  const amounts = extractTotalAndTaxAmounts(text);
+  if (amounts.total && (!fields.totalAmount || amounts.total.entryCount > 1)) {
+    fields.totalAmount = makeField(
+      'totalAmount',
+      amounts.total.minor,
+      template ? Math.max(0.9, amounts.total.confidence) : amounts.total.confidence,
+      template ? 'template' : 'regex',
+      { rawMatch: amounts.total.rawMatch }
+    );
+  }
+  if (amounts.tax && (!fields.taxAmount || amounts.tax.entryCount > 1)) {
+    fields.taxAmount = makeField('taxAmount', amounts.tax.minor, amounts.tax.confidence, 'regex', {
+      rawMatch: amounts.tax.rawMatch,
+    });
   }
 
   if (!fields.billingCycle && docType === 'subscription') {
